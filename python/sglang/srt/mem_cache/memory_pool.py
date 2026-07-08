@@ -2719,6 +2719,11 @@ class HybridLinearKVPool(KVCache):
 
 
 class MLATokenToKVPool(KVCache):
+    @dataclass
+    class _LayerSplitKVFetchHandle:
+        layer_id: int
+        distributed_work: Optional[Any]
+
     def __init__(
         self,
         size: int,
@@ -2733,6 +2738,7 @@ class MLATokenToKVPool(KVCache):
         end_layer: Optional[int] = None,
         use_dsa: bool = False,
         override_kv_cache_dim: Optional[int] = None,
+        owned_layer_ids: Optional[List[int]] = None,
     ):
         super().__init__(
             size,
@@ -2760,6 +2766,7 @@ class MLATokenToKVPool(KVCache):
             if self.dsa_kv_cache_store_fp8
             else (kv_lora_rank + qk_rope_head_dim)
         )
+        self._init_layer_ownership(owned_layer_ids)
 
         self._create_buffers()
 
@@ -2786,8 +2793,216 @@ class MLATokenToKVPool(KVCache):
                         dtype=self.store_dtype,
                         device=self.device,
                     )
-                    for _ in range(self.layer_num)
+                    for _ in range(self.resident_layer_num)
                 ]
+
+    def _init_layer_ownership(self, owned_layer_ids: Optional[List[int]] = None):
+        # Layer ids passed to attention are global model layer ids. The local
+        # buffer list is compact: entry 0 is the first layer resident on this
+        # rank, not necessarily global layer 0. In the default path the resident
+        # set is the full PP-local layer range, preserving the old
+        # layer_id - start_layer mapping. Layer-split mode passes a smaller
+        # subset and this map keeps callers using global layer ids.
+        if owned_layer_ids is None:
+            owned_layer_ids = list(
+                range(self.start_layer, self.start_layer + self.layer_num)
+            )
+        else:
+            owned_layer_ids = list(owned_layer_ids)
+            if len(set(owned_layer_ids)) != len(owned_layer_ids):
+                raise ValueError(f"Duplicate owned layers: {owned_layer_ids}")
+            invalid_layer_ids = [
+                layer_id
+                for layer_id in owned_layer_ids
+                if not (
+                    self.start_layer <= layer_id < self.start_layer + self.layer_num
+                )
+            ]
+            if invalid_layer_ids:
+                raise ValueError(
+                    "Owned layers must stay within this pool's PP-local layer "
+                    f"range [{self.start_layer}, {self.start_layer + self.layer_num}); "
+                    f"got {invalid_layer_ids}"
+                )
+
+        self.owned_layer_ids = owned_layer_ids
+        self.layer_to_local_idx = {
+            layer_id: local_idx
+            for local_idx, layer_id in enumerate(self.owned_layer_ids)
+        }
+        self.resident_layer_num = len(self.owned_layer_ids)
+        self._layer_split_kv_compute_buffer = None
+        self._layer_split_index_compute_buffer = None
+        self._layer_split_index_compute_layer_id = None
+
+    def has_layer(self, layer_id: int) -> bool:
+        return layer_id in self.layer_to_local_idx
+
+    def get_device_local_layer_idx(self, layer_id: int) -> int:
+        try:
+            return self.layer_to_local_idx[layer_id]
+        except KeyError as e:
+            raise KeyError(
+                f"Layer {layer_id} is not resident in this KV pool. "
+                f"Resident layers: {self.owned_layer_ids}"
+            ) from e
+
+    def _wait_for_layer_transfer(self, layer_id: int):
+        if self.layer_transfer_counter is not None:
+            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+
+    def uses_layer_split_compute_fetch(self) -> bool:
+        return self.resident_layer_num != self.layer_num
+
+    def _get_layer_split_device_module(self):
+        return torch.get_device_module(torch.device(self.device))
+
+    def _get_attn_cp_group_for_layer_split(self):
+        if (
+            not torch.distributed.is_available()
+            or not torch.distributed.is_initialized()
+        ):
+            raise RuntimeError(
+                "DSA CP layer-split compute fetch requires torch.distributed."
+            )
+        from sglang.srt.distributed import get_attn_cp_group
+
+        return get_attn_cp_group()
+
+    def _get_layer_owner_rank(self, layer_id: int) -> int:
+        layer_id = int(layer_id)
+        cp_group = self._get_attn_cp_group_for_layer_split()
+        local_layer_id = layer_id - self.start_layer
+        if not 0 <= local_layer_id < self.layer_num:
+            raise KeyError(
+                f"Layer {layer_id} is outside this pool's PP-local layer range "
+                f"[{self.start_layer}, {self.start_layer + self.layer_num})."
+            )
+        layers_per_rank = math.ceil(self.layer_num / cp_group.world_size)
+        return min(local_layer_id // layers_per_rank, cp_group.world_size - 1)
+
+    def _ensure_layer_split_compute_buffer(self, workspace_kind: str) -> torch.Tensor:
+        if workspace_kind == "kv":
+            attr_name = "_layer_split_kv_compute_buffer"
+            template = self.kv_buffer[0]
+            expected_shape = template.shape
+            expected_dtype = template.dtype
+            expected_device = template.device
+        elif workspace_kind == "index":
+            attr_name = "_layer_split_index_compute_buffer"
+            expected_shape = self.index_k_with_scale_buffer_shape
+            expected_dtype = self.index_k_with_scale_buffer_dtype
+            expected_device = self.device
+        else:
+            raise ValueError(f"Unknown layer-split workspace kind: {workspace_kind}")
+
+        buf = getattr(self, attr_name)
+        if (
+            buf is None
+            or buf.shape != expected_shape
+            or buf.dtype != expected_dtype
+            or buf.device != expected_device
+        ):
+            buf = torch.empty(
+                expected_shape,
+                dtype=expected_dtype,
+                device=expected_device,
+            )
+            setattr(self, attr_name, buf)
+            if workspace_kind == "index":
+                self._layer_split_index_compute_layer_id = None
+        return buf
+
+    def _get_owned_layer_buffer_for_compute(
+        self, workspace_kind: str, layer_id: int
+    ) -> torch.Tensor:
+        self._wait_for_layer_transfer(layer_id)
+        if not self.has_layer(layer_id):
+            owner_rank = self._get_layer_owner_rank(layer_id)
+            raise KeyError(
+                f"Layer {layer_id} owner rank {owner_rank} does not hold it. "
+                f"Resident layers: {self.owned_layer_ids}"
+            )
+        local_idx = self.get_device_local_layer_idx(layer_id)
+        if workspace_kind == "kv":
+            return self.kv_buffer[local_idx]
+        if workspace_kind == "index":
+            return self.index_k_with_scale_buffer[local_idx]
+        raise ValueError(f"Unknown layer-split workspace kind: {workspace_kind}")
+
+    def _fetch_layer_for_compute(
+        self, workspace_kind: str, layer_id: int
+    ) -> torch.Tensor:
+        cp_group = self._get_attn_cp_group_for_layer_split()
+        owner_rank = self._get_layer_owner_rank(layer_id)
+        if cp_group.rank_in_group == owner_rank:
+            layer_buffer = self._get_owned_layer_buffer_for_compute(
+                workspace_kind, layer_id
+            )
+        else:
+            layer_buffer = self._ensure_layer_split_compute_buffer(workspace_kind)
+        return cp_group.broadcast(layer_buffer, src=owner_rank)
+
+    def start_kv_layer_fetch_for_compute(
+        self, layer_id: int, stream=None
+    ) -> Optional["MLATokenToKVPool._LayerSplitKVFetchHandle"]:
+        if not self.uses_layer_split_compute_fetch():
+            return None
+        layer_id = int(layer_id)
+        if not self.start_layer <= layer_id < self.start_layer + self.layer_num:
+            raise KeyError(
+                f"Layer {layer_id} is outside this pool's PP-local layer range "
+                f"[{self.start_layer}, {self.start_layer + self.layer_num})."
+            )
+
+        cp_group = self._get_attn_cp_group_for_layer_split()
+        owner_rank = self._get_layer_owner_rank(layer_id)
+        if cp_group.rank_in_group == owner_rank:
+            layer_buffer = self._get_owned_layer_buffer_for_compute("kv", layer_id)
+        else:
+            layer_buffer = self._ensure_layer_split_compute_buffer("kv")
+
+        device_module = self._get_layer_split_device_module()
+        if stream is None or device_module.is_current_stream_capturing():
+            cp_group.broadcast(layer_buffer, src=owner_rank)
+            return self._LayerSplitKVFetchHandle(
+                layer_id=layer_id, distributed_work=None
+            )
+
+        current_stream = device_module.current_stream()
+        with device_module.stream(stream):
+            stream.wait_stream(current_stream)
+            work = torch.distributed.broadcast(
+                layer_buffer,
+                src=cp_group.ranks[owner_rank],
+                group=cp_group.device_group,
+                async_op=True,
+            )
+        return self._LayerSplitKVFetchHandle(
+            layer_id=layer_id, distributed_work=work
+        )
+
+    def wait_kv_layer_fetch_for_compute(
+        self,
+        layer_id: int,
+        handle: Optional["MLATokenToKVPool._LayerSplitKVFetchHandle"] = None,
+    ) -> torch.Tensor:
+        if not self.uses_layer_split_compute_fetch():
+            return self._get_owned_layer_buffer_for_compute("kv", layer_id)
+
+        if handle is None:
+            return self._fetch_layer_for_compute("kv", layer_id)
+
+        if handle.layer_id != layer_id:
+            raise RuntimeError(
+                f"Layer-split KV fetch handle is for layer "
+                f"{handle.layer_id}, but layer {layer_id} was requested."
+            )
+        if handle.distributed_work is not None:
+            handle.distributed_work.wait()
+        if self.has_layer(layer_id):
+            return self._get_owned_layer_buffer_for_compute("kv", layer_id)
+        return self._ensure_layer_split_compute_buffer("kv")
 
     def _clear_buffers(self):
         del self.kv_buffer
@@ -2802,33 +3017,54 @@ class MLATokenToKVPool(KVCache):
     # for disagg
     def get_contiguous_buf_infos(self):
         # MLA has only one kv_buffer, so only the information of this buffer needs to be returned.
-        kv_data_ptrs = [self.kv_buffer[i].data_ptr() for i in range(self.layer_num)]
-        kv_data_lens = [self.kv_buffer[i].nbytes for i in range(self.layer_num)]
+        kv_data_ptrs = [
+            self.kv_buffer[i].data_ptr() for i in range(len(self.kv_buffer))
+        ]
+        kv_data_lens = [self.kv_buffer[i].nbytes for i in range(len(self.kv_buffer))]
         kv_item_lens = [
-            self.kv_buffer[i][0].nbytes * self.page_size for i in range(self.layer_num)
+            self.kv_buffer[i][0].nbytes * self.page_size
+            for i in range(len(self.kv_buffer))
         ]
         return kv_data_ptrs, kv_data_lens, kv_item_lens
 
     def get_key_buffer(self, layer_id: int):
-        if self.layer_transfer_counter is not None:
-            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        if self.uses_layer_split_compute_fetch():
+            layer_buffer = self.wait_kv_layer_fetch_for_compute(layer_id)
+            if self.store_dtype != self.dtype:
+                return layer_buffer.view(self.dtype)
+            return layer_buffer
+
+        self._wait_for_layer_transfer(layer_id)
+        local_idx = self.get_device_local_layer_idx(layer_id)
 
         if self.store_dtype != self.dtype:
-            return self.kv_buffer[layer_id - self.start_layer].view(self.dtype)
+            return self.kv_buffer[local_idx].view(self.dtype)
 
-        return self.kv_buffer[layer_id - self.start_layer]
+        return self.kv_buffer[local_idx]
 
     def get_value_buffer(self, layer_id: int):
-        if self.layer_transfer_counter is not None:
-            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        if self.uses_layer_split_compute_fetch():
+            layer_buffer = self.wait_kv_layer_fetch_for_compute(layer_id)
+            if self.store_dtype != self.dtype:
+                return layer_buffer[..., : self.kv_lora_rank].view(self.dtype)
+            return layer_buffer[..., : self.kv_lora_rank]
+
+        self._wait_for_layer_transfer(layer_id)
+        local_idx = self.get_device_local_layer_idx(layer_id)
 
         if self.store_dtype != self.dtype:
-            return self.kv_buffer[layer_id - self.start_layer][
-                ..., : self.kv_lora_rank
-            ].view(self.dtype)
-        return self.kv_buffer[layer_id - self.start_layer][..., : self.kv_lora_rank]
+            return self.kv_buffer[local_idx][..., : self.kv_lora_rank].view(self.dtype)
+        return self.kv_buffer[local_idx][..., : self.kv_lora_rank]
 
     def get_kv_buffer(self, layer_id: int):
+        if self.uses_layer_split_compute_fetch():
+            layer_buffer = self.wait_kv_layer_fetch_for_compute(layer_id)
+            if self.store_dtype != self.dtype:
+                return (
+                    layer_buffer.view(self.dtype),
+                    layer_buffer[..., : self.kv_lora_rank].view(self.dtype),
+                )
+            return layer_buffer, layer_buffer[..., : self.kv_lora_rank]
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
 
     def set_kv_buffer(
@@ -2841,6 +3077,7 @@ class MLATokenToKVPool(KVCache):
         loc, _, _ = unwrap_write_loc(loc_info)
         maybe_detect_oob(loc, 0, self.size + self.page_size, "set_kv_buffer (MLA)")
         layer_id = layer.layer_id
+        local_idx = self.get_device_local_layer_idx(layer_id)
         assert not self.dsa_kv_cache_store_fp8
         if dcp_enabled():
             valid_mask = (
@@ -2854,11 +3091,9 @@ class MLATokenToKVPool(KVCache):
             cache_k = cache_k.to(self.dtype)
 
         if self.store_dtype != self.dtype:
-            self.kv_buffer[layer_id - self.start_layer][loc] = cache_k.view(
-                self.store_dtype
-            )
+            self.kv_buffer[local_idx][loc] = cache_k.view(self.store_dtype)
         else:
-            self.kv_buffer[layer_id - self.start_layer][loc] = cache_k
+            self.kv_buffer[local_idx][loc] = cache_k
 
     def set_mla_kv_buffer(
         self,
@@ -2869,12 +3104,13 @@ class MLATokenToKVPool(KVCache):
     ):
         maybe_detect_oob(loc, 0, self.size + self.page_size, "set_mla_kv_buffer (MLA)")
         layer_id = layer.layer_id
+        local_idx = self.get_device_local_layer_idx(layer_id)
 
         if _is_hip and self.use_dsa and self.dtype == fp8_dtype:
             # HIP FP8 path uses raw MLA KV layout (nope + rope) without per-block scales.
             # Fuse BF16/FP16 -> FP8 cast with paged KV write.
             set_mla_kv_buffer_triton_fp8_quant(
-                self.kv_buffer[layer_id - self.start_layer],
+                self.kv_buffer[local_idx],
                 loc,
                 cache_k_nope,
                 cache_k_rope,
@@ -2892,7 +3128,7 @@ class MLATokenToKVPool(KVCache):
             # cache_k_nope_fp8: (num_tokens, 1, 528) uint8 [nope_fp8(512) | scales(16)]
             # cache_k_rope_fp8: (num_tokens, 1, 128) uint8 [rope_bf16_bytes(128)]
             set_mla_kv_buffer_triton(
-                self.kv_buffer[layer_id - self.start_layer],
+                self.kv_buffer[local_idx],
                 loc,
                 cache_k_nope_fp8,
                 cache_k_rope_fp8,
@@ -2906,7 +3142,7 @@ class MLATokenToKVPool(KVCache):
                 cache_k_rope = cache_k_rope.view(self.store_dtype)
 
             set_mla_kv_buffer_triton(
-                self.kv_buffer[layer_id - self.start_layer],
+                self.kv_buffer[local_idx],
                 loc,
                 cache_k_nope,
                 cache_k_rope,
@@ -2953,7 +3189,7 @@ class MLATokenToKVPool(KVCache):
         current_platform.synchronize()
         kv_cache_cpu = []
         chunk_size = self.cpu_offloading_chunk_size
-        for layer_id in range(self.layer_num):
+        for layer_id in range(len(self.kv_buffer)):
             kv_cache_cpu.append([])
             for i in range(0, len(indices), chunk_size):
                 chunk_indices = indices[i : i + chunk_size]
@@ -2967,7 +3203,7 @@ class MLATokenToKVPool(KVCache):
     def load_cpu_copy(self, kv_cache_cpu, indices, mamba_indices=None):
         current_platform.synchronize()
         chunk_size = self.cpu_offloading_chunk_size
-        for layer_id in range(self.layer_num):
+        for layer_id in range(len(self.kv_buffer)):
             for i in range(0, len(indices), chunk_size):
                 chunk_indices = indices[i : i + chunk_size]
                 kv_cpu = kv_cache_cpu[layer_id][i // chunk_size]
@@ -3138,6 +3374,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         end_layer: Optional[int] = None,
         index_buf_size: Optional[int] = None,
         skip_topk_layers: Optional[List[bool]] = None,
+        owned_layer_ids: Optional[List[int]] = None,
     ):
         override_dim = (
             kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
@@ -3156,6 +3393,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
             end_layer,
             use_dsa=True,
             override_kv_cache_dim=override_dim,
+            owned_layer_ids=owned_layer_ids,
         )
         # self.index_k_dtype = torch.float8_e4m3fn
         # self.index_k_scale_dtype = torch.float32
@@ -3171,6 +3409,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
             else [False] * layer_num
         )
         assert len(self.skip_topk_layers) == layer_num
+        self.skip_topk_resident_layers = [
+            self.skip_topk_layers[layer_id - self.start_layer]
+            for layer_id in self.owned_layer_ids
+        ]
 
         if _is_hip:
             if aiter_can_use_preshuffle_paged_mqa():
@@ -3192,6 +3434,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 index_head_dim + index_head_dim // self.quant_block_size * 4
             )
             num_pages = (index_buf_size + page_size + 1) // self.page_size
+            self.index_k_with_scale_buffer_shape = (num_pages, cols)
             self.index_k_with_scale_buffer = [
                 torch.zeros(
                     # Layout:
@@ -3200,17 +3443,48 @@ class DSATokenToKVPool(MLATokenToKVPool):
                     #     data: for page i,
                     #         * buf[i, :page_size * head_dim] for fp8 data
                     #         * buf[i, page_size * head_dim:].view(float32) for scale
-                    (0 if self.skip_topk_layers[i] else num_pages, cols),
+                    (0 if self.skip_topk_resident_layers[i] else num_pages, cols),
                     dtype=self.index_k_with_scale_buffer_dtype,
                     device=device,
                 )
-                for i in range(layer_num)
+                for i in range(self.resident_layer_num)
             ]
         self._finalize_allocation_log(size)
 
     def _clear_buffers(self):
         del self.kv_buffer
         del self.index_k_with_scale_buffer
+
+    def _check_index_layer_materializable(self, layer_id: int) -> None:
+        pp_local_layer_id = layer_id - self.start_layer
+        if self.skip_topk_layers[pp_local_layer_id]:
+            raise RuntimeError(
+                f"Layer {layer_id} is a DSA skip_topk layer and does not own "
+                "materializable indexer KV. It should reuse previous topk indices."
+            )
+
+    def _fetch_layer_for_compute(
+        self, workspace_kind: str, layer_id: int
+    ) -> torch.Tensor:
+        if workspace_kind == "index":
+            self._check_index_layer_materializable(layer_id)
+        return super()._fetch_layer_for_compute(workspace_kind, layer_id)
+
+    def ensure_index_kvcache_ready_for_compute(self, layer_id: int) -> torch.Tensor:
+        if not self.uses_layer_split_compute_fetch():
+            return self.get_index_k_with_scale_storage_buffer(layer_id)
+
+        layer_id = int(layer_id)
+        self._check_index_layer_materializable(layer_id)
+        if self.has_layer(layer_id):
+            return self._get_owned_layer_buffer_for_compute("index", layer_id)
+
+        if self._layer_split_index_compute_layer_id == layer_id:
+            return self._ensure_layer_split_compute_buffer("index")
+
+        buf = self._fetch_layer_for_compute("index", layer_id)
+        self._layer_split_index_compute_layer_id = layer_id
+        return buf
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
         """Move latent KV and the DSA indexer cache (key + scale) in lockstep."""
@@ -3222,14 +3496,21 @@ class DSATokenToKVPool(MLATokenToKVPool):
         tgt_loc_flat = tgt_loc.view(-1).long()
         src_loc_flat = src_loc.view(-1).long()
         for i, index_k in enumerate(self.index_k_with_scale_buffer):
-            if self.skip_topk_layers[i]:
+            if self.skip_topk_resident_layers[i]:
                 continue
             index_k[tgt_loc_flat] = index_k[src_loc_flat]
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
-        if self.layer_transfer_counter is not None:
-            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
-        return self.index_k_with_scale_buffer[layer_id - self.start_layer]
+        if self.uses_layer_split_compute_fetch():
+            return self.ensure_index_kvcache_ready_for_compute(layer_id)
+
+        return self.get_index_k_with_scale_storage_buffer(layer_id)
+
+    def get_index_k_with_scale_storage_buffer(self, layer_id: int) -> torch.Tensor:
+        self._wait_for_layer_transfer(layer_id)
+        return self.index_k_with_scale_buffer[
+            self.get_device_local_layer_idx(layer_id)
+        ]
 
     def get_index_k_continuous(
         self,
@@ -3237,9 +3518,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
         seq_len: int,
         page_indices: torch.Tensor,
     ):
-        if self.layer_transfer_counter is not None:
-            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
-        buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
+        if self.uses_layer_split_compute_fetch():
+            buf = self.ensure_index_kvcache_ready_for_compute(layer_id)
+        else:
+            self._wait_for_layer_transfer(layer_id)
+            buf = self.index_k_with_scale_buffer[
+                self.get_device_local_layer_idx(layer_id)
+            ]
         return index_buf_accessor.GetK.execute(
             self, buf, seq_len=seq_len, page_indices=page_indices
         )
@@ -3250,9 +3535,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
         seq_len: int,
         page_indices: torch.Tensor,
     ):
-        if self.layer_transfer_counter is not None:
-            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
-        buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
+        if self.uses_layer_split_compute_fetch():
+            buf = self.ensure_index_kvcache_ready_for_compute(layer_id)
+        else:
+            self._wait_for_layer_transfer(layer_id)
+            buf = self.index_k_with_scale_buffer[
+                self.get_device_local_layer_idx(layer_id)
+            ]
         return index_buf_accessor.GetS.execute(
             self, buf, seq_len=seq_len, page_indices=page_indices
         )
@@ -3276,9 +3565,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
                  k_fp8: (seq_len, index_head_dim), uint8
                  k_scale: (seq_len, 4), uint8
         """
-        if self.layer_transfer_counter is not None:
-            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
-        buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
+        if self.uses_layer_split_compute_fetch():
+            buf = self.ensure_index_kvcache_ready_for_compute(layer_id)
+        else:
+            self._wait_for_layer_transfer(layer_id)
+            buf = self.index_k_with_scale_buffer[
+                self.get_device_local_layer_idx(layer_id)
+            ]
         return index_buf_accessor.GetKAndS.execute(
             self,
             buf,
@@ -3295,7 +3588,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
     ) -> None:
-        buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
+        buf = self.index_k_with_scale_buffer[
+            self.get_device_local_layer_idx(layer_id)
+        ]
         index_buf_accessor.SetKAndS.execute(
             pool=self, buf=buf, loc=loc, index_k=index_k, index_k_scale=index_k_scale
         )
@@ -3313,8 +3608,8 @@ class DSATokenToKVPool(MLATokenToKVPool):
         index_k_cpu = []
         chunk_size = self.cpu_offloading_chunk_size
         page_chunk_size = max(1, chunk_size // self.page_size)
-        for layer_id in range(self.layer_num):
-            if self.skip_topk_layers[layer_id]:
+        for layer_id in range(len(self.index_k_with_scale_buffer)):
+            if self.skip_topk_resident_layers[layer_id]:
                 index_k_cpu.append([])
                 continue
             index_k_cpu.append([])
@@ -3338,8 +3633,8 @@ class DSATokenToKVPool(MLATokenToKVPool):
         torch.cuda.synchronize()
         chunk_size = self.cpu_offloading_chunk_size
         page_chunk_size = max(1, chunk_size // self.page_size)
-        for layer_id in range(self.layer_num):
-            if self.skip_topk_layers[layer_id]:
+        for layer_id in range(len(self.index_k_with_scale_buffer)):
+            if self.skip_topk_resident_layers[layer_id]:
                 continue
             for i in range(0, len(page_indices), page_chunk_size):
                 chunk_page_indices = page_indices[i : i + page_chunk_size]
@@ -3353,18 +3648,20 @@ class DSATokenToKVPool(MLATokenToKVPool):
 
     def get_state_buf_infos(self):
         data_ptrs = [
-            self.index_k_with_scale_buffer[i].data_ptr() for i in range(self.layer_num)
+            self.index_k_with_scale_buffer[i].data_ptr()
+            for i in range(len(self.index_k_with_scale_buffer))
         ]
         data_lens = [
-            self.index_k_with_scale_buffer[i].nbytes for i in range(self.layer_num)
+            self.index_k_with_scale_buffer[i].nbytes
+            for i in range(len(self.index_k_with_scale_buffer))
         ]
         item_lens = [
             (
                 0
-                if self.skip_topk_layers[i]
+                if self.skip_topk_resident_layers[i]
                 else self.index_k_with_scale_buffer[i][0].nbytes
             )
-            for i in range(self.layer_num)
+            for i in range(len(self.index_k_with_scale_buffer))
         ]
         return data_ptrs, data_lens, item_lens
 

@@ -256,6 +256,33 @@ class DeepseekMLAForwardMixin:
             attn_output_buf=attn_output_buf,
         )
 
+    def _start_main_kv_fetch_during_indexer(
+        self: DeepseekV2AttentionMLA,
+        forward_batch: ForwardBatch,
+        *,
+        fuse_bmm_attention: bool,
+    ):
+        if not self.use_dsa:
+            return None
+        if self.current_attention_backend not in ("dsa", "nsa"):
+            return None
+        if fuse_bmm_attention:
+            return None
+        if self._skip_rope_for_dsa_tilelang_fused():
+            return None
+        if self._fuse_rope_for_trtllm_mla(forward_batch):
+            return None
+
+        token_to_kv_pool = get_token_to_kv_pool()
+        if not token_to_kv_pool.uses_layer_split_compute_fetch():
+            return None
+
+        layer_id = self.attn_mqa.layer_id
+        # Layer-split DSA overlap: make the indexer KVC locally readable first,
+        # then fetch main KV on a side stream while the indexer computes topk.
+        token_to_kv_pool.ensure_index_kvcache_ready_for_compute(layer_id)
+        return get_attn_backend()._start_main_kv_fetch_for_dsa(layer_id)
+
     def forward_absorb_prepare(
         self: DeepseekV2AttentionMLA,
         positions: torch.Tensor,
@@ -277,6 +304,7 @@ class DeepseekMLAForwardMixin:
         q_pe = None
         k_pe = None
         fusion_plan: Optional[MlaBmmFusionPlan] = None
+        main_kv_ready_handle = None
         if self.q_lora_rank is not None:
             q, latent_cache = (
                 get_attn_tp_context()
@@ -375,6 +403,12 @@ class DeepseekMLAForwardMixin:
                         -1, self.num_local_heads, self.qk_head_dim
                     )
                 if self.should_run_indexer(prev_topk_indices):
+                    main_kv_ready_handle = (
+                        self._start_main_kv_fetch_during_indexer(
+                            forward_batch,
+                            fuse_bmm_attention=fuse_bmm_attention,
+                        )
+                    )
                     topk_indices = self.indexer(
                         x=hidden_states,
                         q_lora=q_lora,
@@ -401,6 +435,12 @@ class DeepseekMLAForwardMixin:
 
                 if q_lora is not None:
                     if self.should_run_indexer(prev_topk_indices):
+                        main_kv_ready_handle = (
+                            self._start_main_kv_fetch_during_indexer(
+                                forward_batch,
+                                fuse_bmm_attention=fuse_bmm_attention,
+                            )
+                        )
                         topk_indices = self.indexer(
                             x=hidden_states,
                             q_lora=q_lora,
@@ -599,6 +639,7 @@ class DeepseekMLAForwardMixin:
             topk_indices,
             llama_4_scaling,
             fusion_plan,
+            main_kv_ready_handle,
         )
 
     def forward_absorb_core(
@@ -613,8 +654,14 @@ class DeepseekMLAForwardMixin:
         topk_indices,
         llama_4_scaling,
         fusion_plan: Optional[MlaBmmFusionPlan] = None,
+        main_kv_ready_handle=None,
     ):
         save_kv_cache = True
+        dsa_main_kv_ready_arg = (
+            dict(main_kv_ready_handle=main_kv_ready_handle)
+            if main_kv_ready_handle is not None
+            else {}
+        )
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
@@ -666,6 +713,7 @@ class DeepseekMLAForwardMixin:
                             if topk_indices is not None
                             else {}
                         ),
+                        **dsa_main_kv_ready_arg,
                     )
                 else:
                     q_nope_fused = q_cat[..., : self.kv_lora_rank]
@@ -685,6 +733,7 @@ class DeepseekMLAForwardMixin:
                             if topk_indices is not None
                             else {}
                         ),
+                        **dsa_main_kv_ready_arg,
                     )
             else:
                 extra_args = {}
@@ -732,6 +781,7 @@ class DeepseekMLAForwardMixin:
                             if topk_indices is not None
                             else {}
                         ),
+                        **dsa_main_kv_ready_arg,
                     )
                 else:
                     attn_output = self.attn_mqa(
@@ -747,6 +797,7 @@ class DeepseekMLAForwardMixin:
                             if topk_indices is not None
                             else {}
                         ),
+                        **dsa_main_kv_ready_arg,
                     )
         else:
             if _use_aiter_gfx95:

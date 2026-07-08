@@ -309,6 +309,49 @@ class ModelRunnerKVCacheMixin:
 
         return kv_cache_dim
 
+    def _get_dsa_cp_layer_split_owned_layers(
+        self: ModelRunner, is_dsa_model: bool
+    ) -> list[int] | None:
+        """Return the global layer ids whose L1 KV is resident on this CP rank.
+
+        Pipeline parallelism has already narrowed this runner to
+        [start_layer, end_layer). We split only that PP-local layer range across
+        CP ranks, so a CP rank never owns layers from another PP stage.
+        """
+        if not envs.SGLANG_DSA_CP_LAYER_SPLIT_KV_CACHE.get():
+            return None
+        # Layer-split ownership applies only to the target/main model KV. MTP
+        # draft workers keep the existing full-view CP semantics so P/D can
+        # continue sending the appended draft KV segment from CP rank 0.
+        if self.is_draft_worker:
+            return None
+        if not is_dsa_model:
+            return None
+
+        cp_size = self.attn_cp_size
+        if cp_size <= 1:
+            return None
+
+        cp_rank = self.attn_cp_rank or 0
+        layer_ids = list(range(self.start_layer, self.end_layer))
+        layers_per_rank = math.ceil(len(layer_ids) / cp_size)
+        start = cp_rank * layers_per_rank
+        end = min(start + layers_per_rank, len(layer_ids))
+        owned_layer_ids = layer_ids[start:end]
+        if not owned_layer_ids:
+            raise ValueError(
+                "SGLANG_DSA_CP_LAYER_SPLIT_KV_CACHE produced an empty owned layer "
+                f"set for cp_rank={cp_rank}, cp_size={cp_size}, layers={layer_ids}"
+            )
+        logger.info(
+            "DSA CP layer-split KV cache enabled: cp_rank=%s cp_size=%s "
+            "owned_layers=%s",
+            cp_rank,
+            cp_size,
+            owned_layer_ids,
+        )
+        return owned_layer_ids
+
     def _calculate_mamba_ratio(self: ModelRunner) -> int:
         if self.server_args.disable_radix_cache:
             return 1
@@ -963,6 +1006,9 @@ class ModelRunnerKVCacheMixin:
                     dsa_layer_skips_topk(self.model_config.hf_config, layer_id)
                     for layer_id in range(self.start_layer, self.end_layer)
                 ]
+            owned_layer_ids = self._get_dsa_cp_layer_split_owned_layers(is_dsa_model)
+            if owned_layer_ids is not None:
+                pool_kwargs["owned_layer_ids"] = owned_layer_ids
             self.token_to_kv_pool = PoolCls(
                 self.max_total_num_tokens,
                 page_size=self.page_size,

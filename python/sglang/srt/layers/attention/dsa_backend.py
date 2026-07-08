@@ -391,6 +391,7 @@ class DeepseekSparseAttnBackend(
         self.enable_auto_select_prefill_impl = self.dsa_prefill_impl == "flashmla_auto"
 
         self._arange_buf = torch.arange(16384, device=self.device, dtype=torch.int32)
+        self._layer_split_main_kv_fetch_stream = None
 
         if _is_hip:
             max_bs = model_runner.req_to_token_pool.size
@@ -667,6 +668,27 @@ class DeepseekSparseAttnBackend(
         raise RuntimeError(
             f"Unsupported {self.dsa_topk_backend = } for SGLANG_DSA_FUSE_TOPK."
         )
+
+    def _start_main_kv_fetch_for_dsa(self, layer_id: int):
+        if not self.token_to_kv_pool.uses_layer_split_compute_fetch():
+            return None
+        device_module = torch.get_device_module(torch.device(self.device))
+        if device_module.is_current_stream_capturing():
+            return self.token_to_kv_pool.start_kv_layer_fetch_for_compute(
+                layer_id, None
+            )
+        if self._layer_split_main_kv_fetch_stream is None:
+            self._layer_split_main_kv_fetch_stream = device_module.Stream()
+        return self.token_to_kv_pool.start_kv_layer_fetch_for_compute(
+            layer_id, self._layer_split_main_kv_fetch_stream
+        )
+
+    def _get_ready_main_kv_for_dsa(self, layer_id: int, handle=None):
+        if handle is not None:
+            return self.token_to_kv_pool.wait_kv_layer_fetch_for_compute(
+                layer_id, handle
+            )
+        return self.token_to_kv_pool.get_key_buffer(layer_id)
 
     def get_device_int32_arange(self, length: int) -> torch.Tensor:
         if length > len(self._arange_buf):
@@ -1813,6 +1835,7 @@ class DeepseekSparseAttnBackend(
         cos_sin_cache: Optional[torch.Tensor] = None,
         is_neox: Optional[bool] = False,
         llama_4_scaling: Optional[torch.Tensor] = None,
+        main_kv_ready_handle=None,
     ) -> torch.Tensor:
 
         causal = not layer.is_cross_attention
@@ -1844,6 +1867,7 @@ class DeepseekSparseAttnBackend(
                 is_neox,
                 llama_4_scaling,
                 is_prefill=True,
+                main_kv_ready_handle=main_kv_ready_handle,
             )
 
         if k is not None:
@@ -1854,12 +1878,13 @@ class DeepseekSparseAttnBackend(
                     if not layer.is_cross_attention
                     else forward_batch.encoder_out_cache_loc
                 )
-                self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
-                    layer,
-                    cache_loc,
-                    k,
-                    k_rope,
-                )
+                if self.token_to_kv_pool.has_layer(layer.layer_id):
+                    self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
+                        layer,
+                        cache_loc,
+                        k,
+                        k_rope,
+                    )
 
         # Use MHA kernel if in MHA_ONE_SHOT mode
         if self.use_mha:
@@ -1879,7 +1904,9 @@ class DeepseekSparseAttnBackend(
 
         # Do absorbed multi-latent attention (MLA path)
         assert q_rope is not None
-        kv_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        main_kv_handle = main_kv_ready_handle or self._start_main_kv_fetch_for_dsa(
+            layer.layer_id
+        )
 
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
@@ -1930,6 +1957,8 @@ class DeepseekSparseAttnBackend(
             page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(
                 page_table_1
             ).to(torch.int32)
+
+        kv_cache = self._get_ready_main_kv_for_dsa(layer.layer_id, main_kv_handle)
 
         if dsa_impl == "tilelang":
             if q_rope is not None:
@@ -2048,6 +2077,7 @@ class DeepseekSparseAttnBackend(
         cos_sin_cache: Optional[torch.Tensor] = None,
         is_neox: Optional[bool] = False,
         llama_4_scaling: Optional[torch.Tensor] = None,
+        main_kv_ready_handle=None,
     ) -> torch.Tensor:
 
         causal = not layer.is_cross_attention
@@ -2069,6 +2099,7 @@ class DeepseekSparseAttnBackend(
                 cos_sin_cache,
                 is_neox,
                 llama_4_scaling,
+                main_kv_ready_handle=main_kv_ready_handle,
             )
 
         if k is not None:
@@ -2079,15 +2110,18 @@ class DeepseekSparseAttnBackend(
                     if not layer.is_cross_attention
                     else forward_batch.encoder_out_cache_loc
                 )
-                self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
-                    layer,
-                    cache_loc,
-                    k,
-                    k_rope,
-                )
+                if self.token_to_kv_pool.has_layer(layer.layer_id):
+                    self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
+                        layer,
+                        cache_loc,
+                        k,
+                        k_rope,
+                    )
 
         # Do absorbed multi-latent attention
-        kv_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        main_kv_handle = main_kv_ready_handle or self._start_main_kv_fetch_for_dsa(
+            layer.layer_id
+        )
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             q_rope = q_rope.view(
@@ -2123,6 +2157,8 @@ class DeepseekSparseAttnBackend(
                 topk_indices=topk_indices,
                 page_size=1,
             )
+
+        kv_cache = self._get_ready_main_kv_for_dsa(layer.layer_id, main_kv_handle)
 
         if self.dsa_decode_impl == "flashmla_sparse":
             if q_rope is not None:
@@ -2607,6 +2643,7 @@ class DeepseekSparseAttnBackend(
         is_neox: Optional[bool] = False,
         llama_4_scaling: Optional[torch.Tensor] = None,
         is_prefill: bool = False,
+        main_kv_ready_handle=None,
     ) -> torch.Tensor:
         """Forward using TRT-LLM sparse MLA kernel."""
         import flashinfer.decode
@@ -2654,10 +2691,12 @@ class DeepseekSparseAttnBackend(
                 if not layer.is_cross_attention
                 else forward_batch.encoder_out_cache_loc
             )
-            self.token_to_kv_pool.set_mla_kv_buffer(layer, cache_loc, k, k_rope)
+            if self.token_to_kv_pool.has_layer(layer.layer_id):
+                self.token_to_kv_pool.set_mla_kv_buffer(layer, cache_loc, k, k_rope)
 
-        k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
-        kv_cache = k_cache.view(-1, self.real_page_size, self.kv_cache_dim).unsqueeze(1)
+        main_kv_handle = main_kv_ready_handle or self._start_main_kv_fetch_for_dsa(
+            layer.layer_id
+        )
 
         if merge_query:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
@@ -2687,6 +2726,9 @@ class DeepseekSparseAttnBackend(
                 topk_indices=topk_indices,
                 page_size=1,
             )
+
+        k_cache = self._get_ready_main_kv_for_dsa(layer.layer_id, main_kv_handle)
+        kv_cache = k_cache.view(-1, self.real_page_size, self.kv_cache_dim).unsqueeze(1)
 
         q_scale = 1.0
         k_scale = (

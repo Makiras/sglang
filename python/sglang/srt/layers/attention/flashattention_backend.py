@@ -1029,13 +1029,14 @@ class FlashAttentionBackend(AttentionBackend):
                     # (rebuild_cp_kv_cache ran upstream in
                     # forward_absorb_prepare); rank-local otherwise.
                     # out_cache_loc is never zigzag-split, so the write
-                    # lands in the right slots on every rank in either case.
-                    self.token_to_kv_pool.set_mla_kv_buffer(
-                        layer,
-                        cache_loc,
-                        k,
-                        k_rope,
-                    )
+                    # lands in the right slots on owner ranks in either case.
+                    if self.token_to_kv_pool.has_layer(layer.layer_id):
+                        self.token_to_kv_pool.set_mla_kv_buffer(
+                            layer,
+                            cache_loc,
+                            k,
+                            k_rope,
+                        )
                 elif is_cp_mode:
                     # Dense-MHA CP: k, v are still rank-local; backend
                     # all-gathers and writes to the per-rank pool.
