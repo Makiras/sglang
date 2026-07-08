@@ -904,7 +904,20 @@ class NixlKVManager(CommonKVManager):
             )
         peer_info.kv_xfer_segments = prepared_segments
 
+    def _uses_layer_split_kv_ptr_layout(self) -> bool:
+        layer_ids = getattr(self.kv_args, "prefill_layer_ids", None)
+        end_layer = getattr(self.kv_args, "prefill_end_layer", None)
+        if layer_ids is None or end_layer is None:
+            return False
+        full_layer_ids = list(range(self.kv_args.prefill_start_layer, end_layer))
+        # prefill_layer_ids describes the main-model prefix. kv_data_ptrs may
+        # include speculative draft KV appended after that prefix.
+        has_main_prefix = len(layer_ids) <= len(self.kv_args.kv_data_ptrs)
+        return list(layer_ids) != full_layer_ids and has_main_prefix
+
     def _prepare_payload_xfer(self, peer_info: KVArgsRegisterInfo):
+        if self._uses_layer_split_kv_ptr_layout():
+            return
         assert self.src_mem_kind is not None
         src_mem_kind = self.src_mem_kind
 
@@ -1317,6 +1330,7 @@ class NixlKVManager(CommonKVManager):
         # Prepped path (KV only; state transfers use the non-prepped path below).
         if (
             src_data_ptrs is self.kv_args.kv_data_ptrs
+            and not self._uses_layer_split_kv_ptr_layout()
             and "" in self.prep_handles
             and peer_name in self.prep_handles
         ):

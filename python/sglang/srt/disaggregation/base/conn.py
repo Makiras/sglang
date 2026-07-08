@@ -65,6 +65,10 @@ class KVArgs:
     # layer-indexed layout (e.g. DeepSeek V4's buffer-type-organized flat
     # list).
     prefill_end_layer: Optional[int]
+    # Global layer ids corresponding to prefill-side main-model per-layer
+    # pointer lists. In CP layer-split mode this can be a strict subset of
+    # [prefill_start_layer, prefill_end_layer).
+    prefill_layer_ids: Optional[List[int]]
     # For DeepSeek V4 (and other compressed-MLA) memory pools only.
     # Full-model compression ratio per layer (entries are 0/4/128). Used by
     # the connection layer to slice the buffer-type-organized flat list in a

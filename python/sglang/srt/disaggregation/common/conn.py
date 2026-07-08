@@ -75,6 +75,7 @@ class PrefillServerInfo:
     page_size: Optional[int]
     kv_cache_dtype: Optional[str]
     follow_bootstrap_room: bool
+    layer_split_kv_cache: bool = False
 
     # Pre-computed rank mapping (set by try_ensure_parallel_info on decode side)
     target_tp_rank: Optional[int] = None
@@ -94,6 +95,7 @@ class PrefillServerInfo:
             str(self.kv_cache_dtype) if self.kv_cache_dtype is not None else None
         )
         self.follow_bootstrap_room = bool(self.follow_bootstrap_room)
+        self.layer_split_kv_cache = bool(self.layer_split_kv_cache)
 
 
 @dataclasses.dataclass
@@ -142,6 +144,21 @@ class CommonKVManager(BaseKVManager):
         self.enable_all_cp_ranks_for_transfer = (
             envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.get()
         )
+        self.enable_dsa_cp_layer_split_kv_cache = (
+            envs.SGLANG_DSA_CP_LAYER_SPLIT_KV_CACHE.get()
+        )
+        if (
+            self.enable_all_cp_ranks_for_transfer
+            and self.enable_dsa_cp_layer_split_kv_cache
+        ):
+            raise RuntimeError(
+                "Invalid disaggregation CP transfer configuration: "
+                "SGLANG_DSA_CP_LAYER_SPLIT_KV_CACHE and "
+                "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER are mutually "
+                "exclusive. Layer-split transfers main KV by CP-owned layers; "
+                "ALL_CP_RANKS_TRANSFER transfers every registered layer by "
+                "page slice."
+            )
 
         # bind zmq socket
         self._zmq_ctx = zmq.Context()
@@ -159,9 +176,13 @@ class CommonKVManager(BaseKVManager):
 
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # When SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER is True, all CP ranks
-            # participate in KV transfer; Otherwise only CP rank 0 sends.
+            # participate in page-sliced KV transfer. DSA CP layer-split uses a
+            # separate owner-layer transfer path where every CP rank can send
+            # main KV, while draft KV remains CP0-only via ptr-list mapping.
+            # Otherwise only CP rank 0 sends.
             self.is_dummy_cp_rank = (
                 not self.enable_all_cp_ranks_for_transfer
+                and not self.enable_dsa_cp_layer_split_kv_cache
                 and self.attn_cp_size > 1
                 and self.attn_cp_rank != 0
             )
@@ -333,7 +354,9 @@ class CommonKVManager(BaseKVManager):
             target_cp_ranks = [self.attn_cp_rank]
         else:
             target_cp_ranks = list(range(info.attn_cp_size))
-            if not self.enable_all_cp_ranks_for_transfer:
+            if info.layer_split_kv_cache:
+                required_prefill_response_num *= info.attn_cp_size // self.attn_cp_size
+            elif not self.enable_all_cp_ranks_for_transfer:
                 # Only retrieve from prefill CP rank 0 when not using all ranks
                 target_cp_ranks = target_cp_ranks[:1]
                 required_prefill_response_num *= 1
@@ -528,6 +551,11 @@ class CommonKVManager(BaseKVManager):
         dst_kv_ptrs: List[int],
         state_type: Optional[StateType] = None,
     ) -> Tuple[List[int], List[int], int]:
+        mapped = self.get_layer_split_ptrs_with_pp(src_kv_ptrs, dst_kv_ptrs)
+        if mapped is not None:
+            src_kv_ptrs, sliced_dst_kv_ptrs = mapped
+            return src_kv_ptrs, sliced_dst_kv_ptrs, len(src_kv_ptrs)
+
         # Fast path: both sides use exactly the same PP layout
         if len(src_kv_ptrs) == len(dst_kv_ptrs):
             return src_kv_ptrs, dst_kv_ptrs, len(src_kv_ptrs)
@@ -553,6 +581,90 @@ class CommonKVManager(BaseKVManager):
         # Decode pp size should be equal to prefill pp size or 1
         sliced_dst_kv_ptrs = dst_kv_ptrs[start_layer:end_layer]
         return src_kv_ptrs, sliced_dst_kv_ptrs, len(src_kv_ptrs)
+
+    def get_layer_split_ptrs_with_pp(
+        self, src_ptrs: List[int], dst_ptrs: List[int]
+    ) -> Optional[Tuple[List[int], List[int]]]:
+        prefill_layer_ids = getattr(self.kv_args, "prefill_layer_ids", None)
+        if prefill_layer_ids is None:
+            return None
+        end_layer = getattr(self.kv_args, "prefill_end_layer", None)
+        if end_layer is not None:
+            full_layer_ids = list(range(self.kv_args.prefill_start_layer, end_layer))
+            if list(prefill_layer_ids) == full_layer_ids:
+                return None
+
+        # In DSA CP layer-split mode the prefill-side pointer list has a
+        # main-model prefix described by prefill_layer_ids. Speculative draft KV,
+        # when present, keeps the existing append layout after that prefix. Only
+        # CP rank 0 sends that draft suffix; non-owner CP ranks send main owned
+        # layers only.
+        main_ptr_count = len(prefill_layer_ids)
+        if len(src_ptrs) < main_ptr_count:
+            raise ValueError(
+                "Prefill KV ptr list is shorter than prefill_layer_ids: "
+                f"src_ptrs={len(src_ptrs)}, layer_ids={prefill_layer_ids}"
+            )
+        include_draft_suffix = self.attn_cp_rank == 0
+        src_count = len(src_ptrs) if include_draft_suffix else main_ptr_count
+        mapped_dst_ptrs = self._select_dst_ptrs_by_layer_ids(
+            dst_ptrs,
+            prefill_layer_ids,
+            src_count,
+            include_draft_suffix=include_draft_suffix,
+        )
+        return src_ptrs[:src_count], mapped_dst_ptrs
+
+    def _select_dst_ptrs_by_layer_ids(
+        self,
+        dst_ptrs: List[int],
+        layer_ids: List[int],
+        src_ptr_count: int,
+        *,
+        include_draft_suffix: bool,
+    ) -> List[int]:
+        if not layer_ids:
+            return []
+
+        start_layer = self.kv_args.prefill_start_layer
+        end_layer = getattr(self.kv_args, "prefill_end_layer", None)
+        if end_layer is None:
+            max_layer_id = max(layer_ids)
+            if max_layer_id < len(dst_ptrs):
+                return [dst_ptrs[layer_id] for layer_id in layer_ids]
+            raise ValueError(
+                "Cannot map prefill layer ids to decode ptrs without "
+                f"prefill_end_layer: layer_ids={layer_ids}, dst_layers={len(dst_ptrs)}"
+            )
+
+        main_layer_num = end_layer - start_layer
+        mapped_indices = []
+        for layer_id in layer_ids:
+            if start_layer <= layer_id < end_layer:
+                mapped_indices.append(layer_id - start_layer)
+            elif 0 <= layer_id < len(dst_ptrs):
+                mapped_indices.append(layer_id)
+            else:
+                raise ValueError(
+                    "Cannot map prefill layer id to decode ptr: "
+                    f"layer_id={layer_id}, dst_layers={len(dst_ptrs)}, "
+                    f"prefill_range=[{start_layer}, {end_layer})"
+                )
+
+        draft_src_count = src_ptr_count - len(layer_ids)
+        if include_draft_suffix and draft_src_count:
+            mapped_indices.extend(
+                main_layer_num + draft_idx for draft_idx in range(draft_src_count)
+            )
+
+        if all(index < len(dst_ptrs) for index in mapped_indices):
+            return [dst_ptrs[index] for index in mapped_indices]
+
+        raise ValueError(
+            "Cannot map prefill layer ids to decode ptrs: "
+            f"layer_ids={layer_ids}, dst_layers={len(dst_ptrs)}, "
+            f"prefill_range=[{start_layer}, {end_layer})"
+        )
 
     def _mla_slice_ptrs_for_pp(
         self,
@@ -1385,6 +1497,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                     if self.follow_bootstrap_room is not None
                     else True
                 ),
+                layer_split_kv_cache=self.enable_dsa_cp_layer_split_kv_cache,
             )
             return web.json_response(dataclasses.asdict(info), status=200)
 
