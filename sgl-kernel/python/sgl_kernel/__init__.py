@@ -79,7 +79,9 @@ else:
         transfer_kv_all_layer,
         transfer_kv_all_layer_mla,
         transfer_kv_per_layer,
+        transfer_kv_per_layer_direct_lf_pf,
         transfer_kv_per_layer_mla,
+        transfer_kv_per_layer_mla_lf_pf,
     )
     from sgl_kernel.mamba import (
         causal_conv1d_fn_cpu,
@@ -203,7 +205,9 @@ else:
         "transfer_kv_all_layer",
         "transfer_kv_all_layer_mla",
         "transfer_kv_per_layer",
+        "transfer_kv_per_layer_direct_lf_pf",
         "transfer_kv_per_layer_mla",
+        "transfer_kv_per_layer_mla_lf_pf",
         "tree_speculative_sampling_target_only",
         "verify_tree_greedy",
         "weak_ref_tensor",

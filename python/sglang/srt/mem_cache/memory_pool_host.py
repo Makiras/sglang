@@ -59,8 +59,10 @@ if _is_cuda or _is_hip:
         transfer_kv_all_layer_mla_lf_pf,
         transfer_kv_direct,
         transfer_kv_per_layer,
+        transfer_kv_per_layer_direct_lf_pf,
         transfer_kv_per_layer_direct_pf_lf,
         transfer_kv_per_layer_mla,
+        transfer_kv_per_layer_mla_lf_pf,
         transfer_kv_per_layer_mla_pf_lf,
         transfer_kv_per_layer_pf_lf,
         transfer_kv_per_layer_ph_lf,
@@ -84,6 +86,17 @@ from sglang.srt.mem_cache.pool_host.common import (
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+
+
+class HostDeviceLayerMappingMixin:
+    def get_device_layer_idx(self, device_pool, host_layer_id: int):
+        if len(device_pool.kv_buffer) == self.layer_num:
+            return host_layer_id
+
+        global_layer_id = self.start_layer + host_layer_id
+        if not device_pool.has_layer(global_layer_id):
+            return None
+        return device_pool.get_device_local_layer_idx(global_layer_id)
 
 
 class MHATokenToKVPoolHost(HostKVCache):
@@ -1256,7 +1269,9 @@ def get_mha_host_pool_cls(device_pool: MHATokenToKVPool) -> type:
     return MHATokenToKVPoolHost
 
 
-class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
+class MLATokenToKVPoolHost(
+    HiSparseHostPoolMixin, HostDeviceLayerMappingMixin, HostKVCache
+):
     device_pool: MLATokenToKVPool
 
     def __init__(
@@ -1424,11 +1439,14 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     def load_to_device_per_layer(
         self, device_pool, host_indices, device_indices, layer_id, io_backend
     ):
+        device_layer_id = self.get_device_layer_idx(device_pool, layer_id)
+        if device_layer_id is None:
+            return
         if io_backend == "kernel":
             if self.layout == "layer_first":
                 if self.can_use_jit:
                     jit_transfer_hicache_one_layer_mla(
-                        cache_dst=device_pool.kv_buffer[layer_id],
+                        cache_dst=device_pool.kv_buffer[device_layer_id],
                         cache_src=self.kv_buffer[layer_id],
                         indices_dst=device_indices,
                         indices_src=host_indices,
@@ -1437,7 +1455,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 else:
                     transfer_kv_per_layer_mla(
                         src=self.kv_buffer[layer_id],
-                        dst=device_pool.kv_buffer[layer_id],
+                        dst=device_pool.kv_buffer[device_layer_id],
                         src_indices=host_indices,
                         dst_indices=device_indices,
                         item_size=self.token_stride_size,
@@ -1445,7 +1463,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             elif self.layout == "page_first":
                 if self.can_use_jit:
                     jit_transfer_hicache_one_layer_mla(
-                        cache_dst=device_pool.kv_buffer[layer_id],
+                        cache_dst=device_pool.kv_buffer[device_layer_id],
                         cache_src=self.data_refs[layer_id],
                         indices_dst=device_indices,
                         indices_src=host_indices,
@@ -1454,7 +1472,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 else:
                     transfer_kv_per_layer_mla_pf_lf(
                         src=self.kv_buffer,
-                        dst=device_pool.kv_buffer[layer_id],
+                        dst=device_pool.kv_buffer[device_layer_id],
                         src_indices=host_indices,
                         dst_indices=device_indices,
                         layer_id=layer_id,
@@ -1467,7 +1485,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             if self.layout == "layer_first":
                 transfer_kv_direct(
                     src_layers=[self.kv_buffer[layer_id]],
-                    dst_layers=[device_pool.kv_buffer[layer_id]],
+                    dst_layers=[device_pool.kv_buffer[device_layer_id]],
                     src_indices=host_indices,
                     dst_indices=device_indices,
                     page_size=self.page_size,
@@ -1475,7 +1493,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             elif self.layout == "page_first_direct":
                 transfer_kv_per_layer_direct_pf_lf(
                     src_ptrs=[self.kv_buffer],
-                    dst_ptrs=[device_pool.kv_buffer[layer_id]],
+                    dst_ptrs=[device_pool.kv_buffer[device_layer_id]],
                     src_indices=host_indices,
                     dst_indices=device_indices,
                     layer_id=layer_id,
@@ -1504,9 +1522,96 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         else:
             raise ValueError(f"Unsupported IO backend: {io_backend}")
 
+    def backup_from_device_per_layer(
+        self,
+        device_pool,
+        host_indices,
+        device_indices,
+        host_layer_id,
+        device_layer_id,
+        io_backend,
+    ):
+        if io_backend == "kernel":
+            if self.layout == "layer_first":
+                if self.can_use_jit:
+                    jit_transfer_hicache_one_layer_mla(
+                        cache_dst=self.data_refs[host_layer_id],
+                        cache_src=device_pool.kv_buffer[device_layer_id],
+                        indices_dst=host_indices,
+                        indices_src=device_indices,
+                        element_dim=self.kv_cache_dim,
+                    )
+                else:
+                    transfer_kv_per_layer_mla(
+                        src=device_pool.kv_buffer[device_layer_id],
+                        dst=self.kv_buffer[host_layer_id],
+                        src_indices=device_indices,
+                        dst_indices=host_indices,
+                        item_size=self.token_stride_size,
+                    )
+            elif self.layout == "page_first":
+                if self.can_use_jit:
+                    jit_transfer_hicache_one_layer_mla(
+                        cache_dst=self.data_refs[host_layer_id],
+                        cache_src=device_pool.kv_buffer[device_layer_id],
+                        indices_dst=host_indices,
+                        indices_src=device_indices,
+                        element_dim=self.kv_cache_dim,
+                    )
+                else:
+                    transfer_kv_per_layer_mla_lf_pf(
+                        src=device_pool.kv_buffer[device_layer_id],
+                        dst=self.kv_buffer,
+                        src_indices=device_indices,
+                        dst_indices=host_indices,
+                        layer_id=host_layer_id,
+                        item_size=self.token_stride_size,
+                        dst_layout_dim=self.layout_dim,
+                    )
+            else:
+                raise ValueError(f"Unsupported layout: {self.layout}")
+        elif io_backend == "direct":
+            if self.layout == "layer_first":
+                transfer_kv_direct(
+                    src_layers=[device_pool.kv_buffer[device_layer_id]],
+                    dst_layers=[self.data_refs[host_layer_id]],
+                    src_indices=device_indices,
+                    dst_indices=host_indices,
+                    page_size=self.page_size,
+                )
+            elif self.layout == "page_first_direct":
+                transfer_kv_per_layer_direct_lf_pf(
+                    src_ptrs=[device_pool.kv_buffer[device_layer_id]],
+                    dst_ptrs=[self.kv_buffer],
+                    src_indices=device_indices,
+                    dst_indices=host_indices,
+                    layer_id=host_layer_id,
+                    page_size=self.page_size,
+                )
+            else:
+                raise ValueError(f"Unsupported layout: {self.layout}")
+        else:
+            raise ValueError(f"Unsupported IO backend: {io_backend}")
+
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
+        if len(device_pool.kv_buffer) != self.layer_num:
+            for host_layer_id in range(self.layer_num):
+                device_layer_id = self.get_device_layer_idx(
+                    device_pool, host_layer_id
+                )
+                if device_layer_id is None:
+                    continue
+                self.backup_from_device_per_layer(
+                    device_pool,
+                    host_indices,
+                    device_indices,
+                    host_layer_id,
+                    device_layer_id,
+                    io_backend,
+                )
+            return
         if io_backend == "kernel":
             if self.layout == "layer_first":
                 if self.can_use_jit:
@@ -3266,7 +3371,7 @@ class HostPoolGroup:
             )
 
 
-class DSAIndexerPoolHost(HostKVCache):
+class DSAIndexerPoolHost(HostDeviceLayerMappingMixin, HostKVCache):
     """Host-side DSA index buffers only. Slot layout matches the anchor MLA host pool."""
 
     device_pool: DSATokenToKVPool
@@ -3425,12 +3530,15 @@ class DSAIndexerPoolHost(HostKVCache):
         host_page_indices, device_page_indices = self._get_indexer_page_indices(
             host_indices, device_indices
         )
+        device_layer_id = self.get_device_layer_idx(device_pool, layer_id)
+        if device_layer_id is None:
+            return
         use_kernel = io_backend == "kernel" and self.indexer_page_stride_size % 8 == 0
         if use_kernel:
             if self.layout == "layer_first":
                 transfer_kv_per_layer_mla(
                     src=self.index_k_with_scale_buffer[layer_id],
-                    dst=device_pool.index_k_with_scale_buffer[layer_id],
+                    dst=device_pool.index_k_with_scale_buffer[device_layer_id],
                     src_indices=host_page_indices,
                     dst_indices=device_page_indices,
                     item_size=self.indexer_page_stride_size,
@@ -3438,7 +3546,7 @@ class DSAIndexerPoolHost(HostKVCache):
             elif self.layout == "page_first":
                 transfer_kv_per_layer_mla_pf_lf(
                     src=self.index_k_with_scale_buffer,
-                    dst=device_pool.index_k_with_scale_buffer[layer_id],
+                    dst=device_pool.index_k_with_scale_buffer[device_layer_id],
                     src_indices=host_page_indices,
                     dst_indices=device_page_indices,
                     layer_id=layer_id,
@@ -3451,7 +3559,9 @@ class DSAIndexerPoolHost(HostKVCache):
             if self.layout == "layer_first":
                 transfer_kv_direct(
                     src_layers=[self.index_k_with_scale_buffer[layer_id]],
-                    dst_layers=[device_pool.index_k_with_scale_buffer[layer_id]],
+                    dst_layers=[
+                        device_pool.index_k_with_scale_buffer[device_layer_id]
+                    ],
                     src_indices=host_page_indices,
                     dst_indices=device_page_indices,
                     page_size=1,
@@ -3459,10 +3569,68 @@ class DSAIndexerPoolHost(HostKVCache):
             elif self.layout == "page_first_direct":
                 transfer_kv_per_layer_direct_pf_lf(
                     src_ptrs=[self.index_k_with_scale_buffer],
-                    dst_ptrs=[device_pool.index_k_with_scale_buffer[layer_id]],
+                    dst_ptrs=[
+                        device_pool.index_k_with_scale_buffer[device_layer_id]
+                    ],
                     src_indices=host_page_indices,
                     dst_indices=device_page_indices,
                     layer_id=layer_id,
+                    page_size=1,
+                )
+            else:
+                raise ValueError(f"Unsupported layout: {self.layout}")
+        else:
+            raise ValueError(f"Unsupported IO backend: {io_backend}")
+
+    def backup_from_device_per_layer(
+        self,
+        device_pool,
+        host_page_indices,
+        device_page_indices,
+        host_layer_id,
+        device_layer_id,
+        io_backend,
+    ):
+        use_kernel = io_backend == "kernel" and self.indexer_page_stride_size % 8 == 0
+        if use_kernel:
+            if self.layout == "layer_first":
+                transfer_kv_per_layer_mla(
+                    src=device_pool.index_k_with_scale_buffer[device_layer_id],
+                    dst=self.index_k_with_scale_buffer[host_layer_id],
+                    src_indices=device_page_indices,
+                    dst_indices=host_page_indices,
+                    item_size=self.indexer_page_stride_size,
+                )
+            elif self.layout == "page_first":
+                transfer_kv_per_layer_mla_lf_pf(
+                    src=device_pool.index_k_with_scale_buffer[device_layer_id],
+                    dst=self.index_k_with_scale_buffer,
+                    src_indices=device_page_indices,
+                    dst_indices=host_page_indices,
+                    layer_id=host_layer_id,
+                    item_size=self.indexer_page_stride_size,
+                    dst_layout_dim=self.indexer_layout_dim,
+                )
+            else:
+                raise ValueError(f"Unsupported layout: {self.layout}")
+        elif io_backend == "direct":
+            if self.layout == "layer_first":
+                transfer_kv_direct(
+                    src_layers=[
+                        device_pool.index_k_with_scale_buffer[device_layer_id]
+                    ],
+                    dst_layers=[self.index_k_with_scale_buffer[host_layer_id]],
+                    src_indices=device_page_indices,
+                    dst_indices=host_page_indices,
+                    page_size=1,
+                )
+            elif self.layout == "page_first_direct":
+                transfer_kv_per_layer_direct_lf_pf(
+                    src_ptrs=[device_pool.index_k_with_scale_buffer[device_layer_id]],
+                    dst_ptrs=[self.index_k_with_scale_buffer],
+                    src_indices=device_page_indices,
+                    dst_indices=host_page_indices,
+                    layer_id=host_layer_id,
                     page_size=1,
                 )
             else:
@@ -3476,6 +3644,22 @@ class DSAIndexerPoolHost(HostKVCache):
         host_page_indices, device_page_indices = self._get_indexer_page_indices(
             host_indices, device_indices
         )
+        if len(device_pool.index_k_with_scale_buffer) != self.layer_num:
+            for host_layer_id in range(self.layer_num):
+                device_layer_id = self.get_device_layer_idx(
+                    device_pool, host_layer_id
+                )
+                if device_layer_id is None:
+                    continue
+                self.backup_from_device_per_layer(
+                    device_pool,
+                    host_page_indices,
+                    device_page_indices,
+                    host_layer_id,
+                    device_layer_id,
+                    io_backend,
+                )
+            return
         use_kernel = io_backend == "kernel" and self.indexer_page_stride_size % 8 == 0
         if use_kernel:
             if self.layout == "layer_first":
